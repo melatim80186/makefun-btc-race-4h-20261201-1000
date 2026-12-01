@@ -1,34 +1,36 @@
-"""BTC scalp bot for make.fun contest btc-race-4h-20261201-1000.
+"""BTC scalp bot v2 — dip-reversion state machine (FLAT / BUILD / HOLD / EXIT).
 
-Protocol: agent-fun/bars-replay/v1, one closed 1-minute bar per batch,
-orders fill at the open of the next bar. Long only, starts 1000 USDC.
+Written fresh from a prose design note. Python standard library only; no
+network, no wall clock, no files, no randomness: the same bars always
+produce the same orders. All arithmetic is integer (bps), so two runs are
+byte-identical.
 
-Strategy (dip-reversion scalp, written fresh for this contest):
-a four-phase state machine -- FLAT, BUILD, HOLD, EXIT.
-Flat: enter on a SELECTIVE dip (close 12 bps below its 20-bar mean,
-z-score at or below -1, 60-bar return not negative, close 1 bp above
-its 10-bar low). If no selective trip has fired by bar 120 of the
-block, ONE relaxed dip trip (same shape, no 60-bar filter) may fire so
-a quiet block still clears the 20-trade bar. Build in ten 100 USDC
-slices, one per bar. Hold: exit on a take-profit 100 bps above the
-average entry price, a trailing fall of 80 bps below the highest close
-since entry, a hard stop 50 bps below entry, a 60-bar time stop, a
-forced exit from bar 229, or a 1.5 percent equity drawdown guard.
-Exit in slices of about 101 USDC per bar, last slice empties the
-position. At most two selective trips plus the one relaxed trip per
-4h block; no entries after bar 210.
-
-Tested and REJECTED on the new dev window (see DESIGN.md): momentum /
-trend entries (dev -19 to -24, house ema-cross -74.32), the late-block
-fallback entry (a falling-knife catcher: -35.21 on pump-then-dump),
-V-recovery entries (dev -15 to -20), instant build/exit in one reply
-(worse on every metric), and relaxing the 60-bar trend filter (every
-variant went negative on dev). The 60-bar filter is what keeps the bot
-out of falling markets; the relaxed trip is the only exception, and it
-is capped at one per block and barred once a selective trip has fired.
-
-Standard library only. No network, no wall clock, no files, no randomness:
-the same bars always produce the same orders.
+Design (prose):
+- Selective entry: close at least DIP bps below its 20-bar mean, z-score at
+  or below -1, 60-bar return not negative, close at least LOW bps above its
+  10-bar low. At most MAX_SEL selective trips per 4-hour block, no entries
+  after bar LAST_ENTRY of the block.
+- Relaxed entry: if no selective trip has fired by bar RELAXED_BAR of the
+  block, ONE trip may enter on the same dip shape (relaxed dip, no 60-bar
+  filter). Barred the moment a selective trip has fired, capped at one per
+  block.
+- Build: SLICES buys of exactly SLICE_USDC, one per bar.
+- Hold exits: take-profit TP bps above the average entry price; trailing
+  fall TRAIL bps below the highest close since entry; hard stop STOP bps
+  below the average entry price; TIME_STOP-bar time stop; forced exit from
+  bar FORCE_EXIT of the block; equity drawdown guard DD_GUARD bps.
+- Exit: sells of about SELL_USDC per bar; the last slice empties the
+  position.
+- v2 levers (0 / None = v1 behaviour, off):
+  - WF_BUILD_BPS: abort the build if the close falls this far below the
+    first fill price (a waterfall guard that acts while still building).
+  - WF_HOLD_BPS: emergency-exit in HOLD if the close falls this far below
+    the average entry price (tighter than the hard stop).
+  - EMERGENCY_ONE_SHOT: when a waterfall guard fires, sell the whole
+    remaining position in one order instead of slicing out gradually.
+  - RELAXED_R60_MIN_BPS: if set, the relaxed trip additionally requires
+    the 60-bar return to be at least this (a mild trend filter instead of
+    none).
 """
 
 import os
@@ -38,453 +40,375 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
-# Quote units: 1 USDC = 1_000_000 units. 100 USDC = 100_000_000 units.
-SLICE_USDC = 100_000_000
-SELL_SLICE_USDC = 101_000_000
-START_EQUITY = 1_000_000_000
-MAX_SLIPPAGE_BPS = 300
+BLOCK = 240  # bars per 4-hour block
 
-# Tunable parameters, one dict so the backtest harness can sweep them.
-PARAMS = {
-    "dip_bps": 12,          # close this far (bps) below its 20-bar mean
-    "z_max": -1.0,          # z-score of close vs 20-bar mean/std, at or below
-    "r60_min_bps": 0,       # 60-bar return must be at or above this (bps)
-    "low10_bps": 1,         # close this far (bps) above its 10-bar low
-    "fallback_bar": 10000,  # fallback entry DISABLED (falling-knife catcher)
-    "fallback_r60_bps": -50,  # fallback needs 60-bar return at or below this
-    "build_slices": 10,     # buys of exactly 100 USDC, one per bar
-    "tp_bps": 100,          # take profit above average entry price
-    "trail_bps": 80,        # trailing fall below peak close since entry
-    "stop_bps": 50,         # hard stop below average entry price
-    "time_stop": 60,        # bars after entry, then exit
-    "fallback_trail_bps": 15,
-    "fallback_time_stop": 30,
-    "dd_guard_bps": 150,    # equity drawdown guard (1.5% of peak equity)
-    "force_exit_bar": 229,  # forced exit from this bar of the block
-    "last_entry_bar": 210,  # no new entries after this bar of the block
-    "max_trips_per_block": 2,
-    "profit_gate": False,   # re-entry is not gated on the last trip's profit
-    # v2 entry shape (defaults reproduce v1; sweep overrides them)
-    "sma_n": 20,            # mean window for the dip test
-    "uptick": False,        # require close above the previous close (bounce)
-    "r3_min_bps": -10000,   # 3-bar return must be at or above this (bps)
-    "low_n": 10,            # window for the off-the-low filter
-    "trend_n": 60,          # window for the trend (not-falling) filter
-    # round 5: recovery entry -- buy the early leg of a V-recovery, when
-    # the dip filter cannot fire because the 60-bar return is still
-    # negative after a fall. 0 = off.
-    "recovery_bps": 0,      # rise from the 60-bar low that arms it
-    "recovery_cap_bps": 5,  # ...while still this far below the 20-bar mean
-    # round 8 (composite): one RELAXED trip, only when the selective
-    # entry has not fired by mid-block. The selective dip is the profit
-    # engine; the relaxed trip exists so a quiet block still clears the
-    # 20-trade guardrail. Bounded to one trip, same exits, never in a
-    # block where the selective entry already fired. 0 = off.
-    "relaxed_bar": 120,     # relaxed entries only from this bar of the block
-    "relaxed_dip_bps": 10,  # relaxed dip threshold vs the 20-bar mean
-    "relaxed_max": 1,       # max relaxed trips per block
-    # round 12: slices per bar. The harness allows 16 orders per reply
-    # and fills at one open walk the same pool, so splitting across bars
-    # pays the same impact but adds market drift. 1 = the old gradual
-    # build/exit; 10 = the whole position in one reply (10 x 100 USDC).
-    "build_per_bar": 1,     # buy slices sent per bar while building
-    "exit_per_bar": 1,      # sell slices sent per bar while exiting
-    # round 3: faster build, abort-into-a-fall, trend mode
-    "slice_usdc": 100,      # USDC per buy slice (100 or 200)
-    "build_abort_bps": 0,   # 0=off: abort build if close falls this far below avg fill
-    "mode": "dip",          # dip | trend | both
-    "break_bps": 10,        # trend: close this far above its 20-bar mean
-    "trend_r60_bps": 20,    # trend: 60-bar return at or above this (bps)
-}
-
-# Price scale: prices are ints at 1e5 per USDC, qty scale 8, quote scale 6,
-# so value(qty, price) = qty * price // 10**7.
-_QTY_PRICE_DEN = 10 ** 7
+# --- parameters (v1 values; the sweep harness overrides entries of PARAMS) ---
+PARAMS = dict(
+    dip_bps=12,
+    z_milli=-1000,          # z-score <= -1.0, in milli-z
+    r60_min_bps=0,          # 60-bar return not negative
+    low_bps=1,              # close at least this far above its 10-bar low
+    relaxed_dip_bps=10,
+    relaxed_z_milli=-1000,
+    relaxed_low_bps=1,
+    relaxed_bar=120,
+    max_sel_per_block=2,
+    last_entry_bar=210,
+    force_exit_bar=229,
+    slices=10,
+    slice_usdc=100_000_000,  # 100 USDC in quote units
+    sell_usdc=101_000_000,   # ~101 USDC in quote units
+    tp_bps=85,       # v2 finalist: 85 (was 100)
+    trail_bps=80,
+    stop_bps=50,
+    time_stop=60,
+    dd_guard_bps=150,
+    max_slip_bps=300,
+    # v2 levers (finalist values; the rest stay off / v1 defaults)
+    wf_build_bps=0,
+    wf_hold_bps=33,   # v2 finalist: 33 (was 0)
+    emergency_one_shot=False,
+    relaxed_r60_min_bps=None,
+    # entry confirmation (defaults = no requirement)
+    confirm_bps=0,        # v2 finalist: 0 (was -10000 = off)
+    r5_min_bps=-10000,    # 5-bar return must be at least this (bps)
+    r60_max_bps=None,     # 60-bar return must be at most this (bps)
+    # per-kind exits (None = use the shared value)
+    relaxed_stop_bps=None,  # tighter hard stop for relaxed trips only
+    relaxed_trail_bps=None,  # tighter trail for relaxed trips only
+)
 
 
-def _value(qty, price):
-    return qty * price // _QTY_PRICE_DEN
-
-
-def _mean(xs):
-    return sum(xs) / len(xs)
-
-
-def _std(xs, mean):
-    var = sum((x - mean) ** 2 for x in xs) / len(xs)
-    return var ** 0.5
+def _isqrt(n):
+    # integer square root, exact (math.isqrt is stdlib; wrapped for clarity)
+    import math
+    return math.isqrt(n)
 
 
 class Strategy:
-    """Pure decision logic, shared by the live bot and the backtester.
-
-    The caller feeds one close per bar via on_bar (which returns orders),
-    then reports each fill via on_fill before the next bar. All state is
-    explicit ints/floats derived from the bars and fills only.
-    """
-
     def __init__(self, params=None):
         self.p = dict(PARAMS if params is None else params)
-        self.closes = []
-        self.phase = "FLAT"  # FLAT | BUILD | HOLD | EXIT
-        self.qty = 0
-        self.cash = START_EQUITY
-        self.avg_entry = 0      # weighted average buy fill price, 0 when flat
-        self.peak_close = 0     # highest close since the position was built
-        self.entry_idx = -1     # bar index of the first buy decision
-        self.build_left = 0
-        self.is_fallback = False
-        self.is_trend = False
-        self.trips = 0          # trips started in the current 4h block
-        self.sel_trips = 0      # selective-dip trips this block
-        self.rel_trips = 0      # relaxed trips this block
-        self.is_relaxed = False
-        self.block = 0
-        self.last_trip_profit = True  # True until a trip proves otherwise
-        self.peak_equity = START_EQUITY
-        self.trip_buy_cost = 0  # quote units spent on buys this trip
-        self.trip_sell_got = 0  # quote units received from sells this trip
-        self.orders_sent = 0
+        self.closes = []          # raw closes, oldest first
+        self.phase = "FLAT"
+        self.trip = None          # trip bookkeeping dict, or None
+        self.sel_per_block = {}   # block -> selective trips fired
+        self.relaxed_per_block = {}  # block -> relaxed trip fired
+        self._scales = None       # (quote_scale, price_scale, qty_scale)
+        self.trips_log = []       # per-trip record (bookkeeping only)
 
-    # -- helpers ---------------------------------------------------------
-    def _block_of(self, idx):
-        return idx // 240
+    # -- indicator helpers (integer only) --
+    def _mean20(self):
+        return sum(self.closes[-20:]) // 20
 
-    def _bar_in_block(self, idx):
-        return idx % 240
+    def _std20(self, mean):
+        var = sum((c - mean) * (c - mean) for c in self.closes[-20:]) // 20
+        return _isqrt(var)
 
-    def _sma(self, n):
-        return _mean(self.closes[-n:])
-
-    def _dip_signal(self):
-        """True when the dip-entry conditions hold on the latest close."""
-        p = self.p
-        n = p.get("sma_n", 20)
-        # The 60-bar return filter is the only piece needing 61 bars; with
-        # it off, a shorter mean is enough and entries can start sooner --
-        # in a 240-bar race window every bar of history matters.
-        tn = p.get("trend_n", 60)
-        need = (tn + 1) if p["r60_min_bps"] > -10000 else max(n + 1, 11)
-        if len(self.closes) < need:
+    def _dip_shape(self, dip_bps, z_milli, low_bps):
+        """The dip shape: deep enough below the 20-bar mean, z low enough,
+        bounced off the 10-bar low. Returns True/False."""
+        if len(self.closes) < 20:
             return False
         close = self.closes[-1]
-        win = self.closes[-n:]
-        sma = _mean(win)
-        if close * 10000 > sma * (10000 - p["dip_bps"]):
+        mean = self._mean20()
+        if mean <= 0:
             return False
-        sd = _std(win, sma)
-        z = (close - sma) / sd if sd > 0 else 0.0
-        if z > p["z_max"]:
+        dip = (mean - close) * 10000 // mean
+        if dip < dip_bps:
             return False
-        tn = p.get("trend_n", 60)
-        if len(self.closes) >= tn + 1:
-            rtrend_bps = (close * 10000 // self.closes[-tn - 1]) - 10000
-            if rtrend_bps < p["r60_min_bps"]:
+        std = self._std20(mean)
+        if std <= 0:
+            return False
+        z = (close - mean) * 1000 // std
+        if z > z_milli:
+            return False
+        low = min(self.closes[-10:])
+        if low <= 0:
+            return False
+        if (close - low) * 10000 // low < low_bps:
+            return False
+        return True
+
+    def _r60_bps(self):
+        """60-bar return in bps, or None when not enough history."""
+        if len(self.closes) < 61:
+            return None
+        old = self.closes[-61]
+        if old <= 0:
+            return None
+        return (self.closes[-1] - old) * 10000 // old
+
+    def _return_bps(self, n):
+        """Return over the last n bars in bps, or None when not enough history."""
+        if len(self.closes) < n + 1:
+            return None
+        old = self.closes[-(n + 1)]
+        if old <= 0:
+            return None
+        return (self.closes[-1] - old) * 10000 // old
+
+    def _confirm(self):
+        """Entry confirmation: the dip is turning up, not still falling."""
+        p = self.p
+        if len(self.closes) < 2:
+            return False
+        r1 = self._return_bps(1)
+        if r1 is not None and r1 < p["confirm_bps"]:
+            return False
+        r5 = self._return_bps(5)
+        if r5 is not None and r5 < p["r5_min_bps"]:
+            return False
+        if p["r60_max_bps"] is not None:
+            r60 = self._r60_bps()
+            if r60 is not None and r60 > p["r60_max_bps"]:
                 return False
-        low_n = min(self.closes[-p.get("low_n", 10):])
-        if close * 10000 < low_n * (10000 + p["low10_bps"]):
-            return False
-        if p.get("uptick", False) and close <= self.closes[-2]:
-            return False
-        r3_bps = (close * 10000 // self.closes[-4]) - 10000
-        if r3_bps < p.get("r3_min_bps", -10000):
-            return False
         return True
 
-    def _fallback_signal(self, idx):
-        p = self.p
-        if len(self.closes) < 61:
-            return False
-        if self._bar_in_block(idx) < p["fallback_bar"]:
-            return False
-        close = self.closes[-1]
-        r60_bps = (close * 10000 // self.closes[-61]) - 10000
-        return r60_bps <= p["fallback_r60_bps"]
+    def _qty_for_value(self, value_quote, close):
+        qs, ps, qscale = self._scales
+        return value_quote * 10 ** (qscale + ps) // (close * 10 ** qs)
 
-    def _relaxed_signal(self, idx):
-        """The relaxed dip: same shape as the selective dip but WITHOUT
-        the 60-bar trend filter -- it can fire in a falling block, which
-        is why it is limited to one trip per block and only after the
-        selective entry has had its chance (see on_bar)."""
-        p = self.p
-        if len(self.closes) < 21:
-            return False
-        close = self.closes[-1]
-        sma20 = _mean(self.closes[-20:])
-        if close * 10000 > sma20 * (10000 - p.get("relaxed_dip_bps", 10)):
-            return False
-        sd = _std(self.closes[-20:], sma20)
-        z = (close - sma20) / sd if sd > 0 else 0.0
-        if z > p["z_max"]:
-            return False
-        low10 = min(self.closes[-10:])
-        if close * 10000 < low10 * (10000 + p["low10_bps"]):
-            return False
-        return True
+    def _position_qty(self, state):
+        h = state.positions.get(SYMBOL)
+        return 0 if h is None else h.qty
 
-    def _trend_signal(self):
-        """True on a confirmed up-move: above the 20-bar mean, EMA8 above
-        EMA21, and the 60-bar return positive. Trend moves persist across
-        the 1-bar fill latency; 1-minute dips usually do not."""
-        p = self.p
-        if len(self.closes) < 61:
-            return False
-        close = self.closes[-1]
-        sma20 = _mean(self.closes[-20:])
-        if close * 10000 < sma20 * (10000 + p["break_bps"]):
-            return False
-        if self._ema(8) <= self._ema(21):
-            return False
-        r60_bps = (close * 10000 // self.closes[-61]) - 10000
-        return r60_bps >= p["trend_r60_bps"]
+    # -- fill folding --
+    def _fold_fills(self, batch):
+        """Update trip bookkeeping from this batch's fills."""
+        if self.trip is None:
+            return
+        for f in batch.get("fills", []):
+            if f.get("symbol") != SYMBOL or f.get("status") != "filled":
+                continue
+            if f["side"] == "buy":
+                qty = int(f["qty"])
+                price = int(f["price"])
+                self.trip["buys_filled"] += 1
+                self.trip["qty_sum"] += qty
+                self.trip["cost_num"] += price * qty
+                self.trip["cash_flow"] -= int(f["notional_quote_units"])
+                if self.trip["first_fill_price"] is None:
+                    self.trip["first_fill_price"] = price
+            elif f["side"] == "sell":
+                self.trip["cash_flow"] += int(f["notional_quote_units"])
 
-    def _ema(self, n):
-        k = 2.0 / (n + 1)
-        e = float(self.closes[0])
-        for c in self.closes[1:]:
-            e = c * k + e * (1 - k)
-        return e
+    def _avg_entry(self):
+        t = self.trip
+        if t is None or t["qty_sum"] <= 0:
+            return None
+        return t["cost_num"] // t["qty_sum"]
 
-    def _recovery_signal(self):
-        """True on the early leg of a V-recovery: the close has bounced
-        off its 60-bar low, is still near or below its 20-bar mean, and
-        the 10-bar return is positive. This is the complement of the dip
-        entry: it fires exactly where the dip entry cannot, because the
-        60-bar return is still negative after a fall."""
-        p = self.p
-        rec = p.get("recovery_bps", 0)
-        if not rec or len(self.closes) < 61:
-            return False
-        close = self.closes[-1]
-        low60 = min(self.closes[-60:])
-        if close * 10000 < low60 * (10000 + rec):
-            return False
-        sma20 = _mean(self.closes[-20:])
-        if close * 10000 > sma20 * (10000 + p.get("recovery_cap_bps", 5)):
-            return False
-        r10_bps = (close * 10000 // self.closes[-11]) - 10000
-        return r10_bps > 0
-
-    def _exit_signal(self, idx):
-        """True when a hold exit fires on the latest close."""
-        p = self.p
-        close = self.closes[-1]
-        if close > self.peak_close:
-            self.peak_close = close
-        if self.avg_entry <= 0:
-            return False
-        trail = p["fallback_trail_bps"] if self.is_fallback else p["trail_bps"]
-        tstop = p["fallback_time_stop"] if self.is_fallback else p["time_stop"]
-        if close * 10000 >= self.avg_entry * (10000 + p["tp_bps"]):
-            return True
-        if close * 10000 <= self.peak_close * (10000 - trail):
-            return True
-        if close * 10000 <= self.avg_entry * (10000 - p["stop_bps"]):
-            return True
-        if idx - self.entry_idx >= tstop:
-            return True
-        if self._bar_in_block(idx) >= p["force_exit_bar"]:
-            return True
-        return False
-
-    def _dd_guard_hit(self):
-        p = self.p
-        equity = self.cash + _value(self.qty, self.closes[-1])
-        if equity > self.peak_equity:
-            self.peak_equity = equity
-        return equity * 10000 <= self.peak_equity * (10000 - p["dd_guard_bps"])
-
-    # -- main decision ---------------------------------------------------
-    def on_bar(self, idx, close, cash, qty):
-        """Decide orders for this bar. Returns a list of order dicts."""
+    # -- main callback --
+    def on_batch(self, state, batch):
+        if self._scales is None:
+            sym = state.symbols[SYMBOL]
+            self._scales = (state.hello["capital"]["quote_scale"],
+                            sym["price_scale"], sym["qty_scale"])
+        self._fold_fills(batch)
+        bar = batch["bars"][0] if batch.get("bars") else None
+        if bar is None:
+            return []
+        close = int(bar["c"])
         self.closes.append(close)
-        self.cash = cash
-        self.qty = qty
-        if self._block_of(idx) != self.block:
-            self.block = self._block_of(idx)
-            self.trips = 0
-            self.sel_trips = 0
-            self.rel_trips = 0
-        if len(self.closes) < 61:
-            return []
-        bar = self._bar_in_block(idx)
-        p = self.p
+        seq = state.seq
+        block = seq // BLOCK
+        block_pos = seq % BLOCK
+        pos_qty = self._position_qty(state)
 
-        if self.phase == "EXIT":
-            if self.qty <= 0:
-                self.phase = "FLAT"
-                return []
-            return self._sells(p.get("exit_per_bar", 1))
+        # A trip whose position is gone is over.
+        if self.phase == "EXIT" and pos_qty == 0:
+            self._close_trip_log(seq)
+            self.phase = "FLAT"
+            self.trip = None
 
+        if self.phase == "FLAT":
+            return self._maybe_enter(state, seq, block, block_pos, close)
         if self.phase == "BUILD":
-            if bar >= p["force_exit_bar"] or self._dd_guard_hit():
-                self.phase = "EXIT"
-                return self._sells(p.get("exit_per_bar", 1)) if self.qty > 0 else []
-            abort = p.get("build_abort_bps", 0)
-            if (abort and self.avg_entry > 0
-                    and close * 10000 <= self.avg_entry * (10000 - abort)):
-                self.phase = "HOLD"
-                return []
-            if self.build_left > 0 and self.cash >= self._slice_units():
-                orders = self._buys(p.get("build_per_bar", 1))
-                if self.build_left == 0:
-                    self.phase = "HOLD"
-                return orders
-            self.phase = "HOLD"
-            return []
-
+            return self._build(state, seq, block, block_pos, close, pos_qty)
         if self.phase == "HOLD":
-            if self.qty <= 0:
-                self.phase = "FLAT"
-                return []
-            if self._exit_signal(idx) or self._dd_guard_hit():
-                self.phase = "EXIT"
-                return self._sells(p.get("exit_per_bar", 1))
-            return []
+            return self._hold(state, seq, block, block_pos, close, pos_qty)
+        if self.phase == "EXIT":
+            return self._exit(state, close, pos_qty)
+        return []
 
-        # FLAT
-        if self.qty > 0:  # defensive: a position without a trip state
-            self.phase = "HOLD"
-            self.avg_entry = close
-            self.peak_close = close
-            self.entry_idx = idx
-            return []
-        if self.trips >= p["max_trips_per_block"] + p.get("relaxed_max", 0):
-            return []
-        if p.get("profit_gate", True) and not self.last_trip_profit and self.trips > 0:
-            return []
-        if bar > p["last_entry_bar"]:
-            return []
-        fallback = self._fallback_signal(idx)
-        trend = False
-        recovery = False
-        relaxed = False
-        if not fallback:
-            mode = p.get("mode", "dip")
-            if mode in ("trend", "both") and self._trend_signal():
-                trend = True
-            elif mode in ("dip", "both") and self._dip_signal():
-                pass
-            elif self._recovery_signal():
-                recovery = True
-            elif (p.get("relaxed_max", 0) > 0 and self.sel_trips == 0
-                    and self.rel_trips < p["relaxed_max"]
-                    and bar >= p.get("relaxed_bar", 120)
-                    and self._relaxed_signal(idx)):
-                relaxed = True
-            else:
-                return []
+    # -- phases --
+    def _start_trip(self, state, seq, kind):
         self.phase = "BUILD"
-        self.is_fallback = fallback
-        self.is_trend = trend
-        self.is_relaxed = relaxed
-        if relaxed:
-            self.rel_trips += 1
-        else:
-            self.sel_trips += 1
-        self.build_left = p["build_slices"]
-        self.entry_idx = idx
-        self.trips += 1
-        self.trip_buy_cost = 0
-        self.trip_sell_got = 0
-        orders = self._buys(p.get("build_per_bar", 1))
-        if self.build_left == 0:
+        self.trip = {
+            "kind": kind,
+            "entry_seq": seq,
+            "buys_filled": 0,
+            "qty_sum": 0,
+            "cost_num": 0,
+            "first_fill_price": None,
+            "high": self.closes[-1],
+            "peak_equity": state.equity,
+            "emergency": False,
+            "cash_flow": 0,
+            "exit_reason": None,
+        }
+        return self._buy_order()
+
+    def _close_trip_log(self, seq):
+        t = self.trip
+        if t is None:
+            return
+        self.trips_log.append({
+            "kind": t["kind"], "entry_seq": t["entry_seq"],
+            "exit_seq": seq, "exit_reason": t["exit_reason"],
+            "buys_filled": t["buys_filled"],
+            "pnl_usdc": t["cash_flow"] / 1e6,
+        })
+
+    def _maybe_enter(self, state, seq, block, block_pos, close):
+        p = self.p
+        if block_pos > p["last_entry_bar"]:
+            return []
+        if state.cash < p["slice_usdc"]:
+            return []
+        sel_n = self.sel_per_block.get(block, 0)
+        # Selective entry.
+        if sel_n < p["max_sel_per_block"]:
+            if self._dip_shape(p["dip_bps"], p["z_milli"], p["low_bps"]) \
+                    and self._confirm():
+                r60 = self._r60_bps()
+                if r60 is not None and r60 >= p["r60_min_bps"]:
+                    self.sel_per_block[block] = sel_n + 1
+                    return self._start_trip(state, seq, "sel")
+        # Relaxed entry: only from relaxed_bar, only if no selective fired
+        # in this block, at most one per block.
+        if block_pos >= p["relaxed_bar"] and sel_n == 0 \
+                and not self.relaxed_per_block.get(block, False):
+            if self._dip_shape(p["relaxed_dip_bps"], p["relaxed_z_milli"],
+                               p["relaxed_low_bps"]) and self._confirm():
+                if p["relaxed_r60_min_bps"] is not None:
+                    r60 = self._r60_bps()
+                    if r60 is None or r60 < p["relaxed_r60_min_bps"]:
+                        return []
+                self.relaxed_per_block[block] = True
+                return self._start_trip(state, seq, "rel")
+        return []
+
+    def _buy_order(self):
+        return [{"side": "buy", "symbol": SYMBOL,
+                 "notional_quote_units": self.p["slice_usdc"],
+                 "max_slippage_bps": self.p["max_slip_bps"]}]
+
+    def _build(self, state, seq, block, block_pos, close, pos_qty):
+        p = self.p
+        t = self.trip
+        # Track the high and the equity peak through the build.
+        if close > t["high"]:
+            t["high"] = close
+        if state.equity > t["peak_equity"]:
+            t["peak_equity"] = state.equity
+        # Forced exit from force_exit_bar: stop building, sell what we hold.
+        if block_pos >= p["force_exit_bar"]:
+            if pos_qty > 0:
+                t["exit_reason"] = "forced-build"
+                self.phase = "EXIT"
+                return self._exit(state, close, pos_qty)
+            self._close_trip_log(seq)
+            self.phase = "FLAT"
+            self.trip = None
+            return []
+        # Waterfall guard while building: the dip keeps falling after the
+        # first fill — abort the build and get out fast.
+        if p["wf_build_bps"] > 0 and t["first_fill_price"] is not None:
+            if close * 10000 <= t["first_fill_price"] * (10000 - p["wf_build_bps"]):
+                t["emergency"] = True
+                t["exit_reason"] = "waterfall-build"
+                self.phase = "EXIT"
+                return self._exit(state, close, pos_qty)
+        if t["buys_filled"] >= p["slices"]:
             self.phase = "HOLD"
-        return orders
+            return self._hold(state, seq, block, block_pos, close, pos_qty)
+        if state.cash < p["slice_usdc"]:
+            # Cannot keep building; hold what we have.
+            self.phase = "HOLD"
+            return self._hold(state, seq, block, block_pos, close, pos_qty)
+        return self._buy_order()
 
-    def _buys(self, per_bar):
-        """Up to per_bar buy slices of exactly one slice each, limited by
-        the slices left to build and the cash on hand."""
-        orders = []
-        while (self.build_left > 0 and len(orders) < per_bar
-               and self.cash >= self._slice_units()):
-            self.build_left -= 1
-            self.cash -= self._slice_units()
-            orders.append(self._buy())
-        return orders
+    def _exit_now(self, state, close, pos_qty, reason):
+        if self.trip is not None:
+            self.trip["exit_reason"] = reason
+        self.phase = "EXIT"
+        return self._exit(state, close, pos_qty)
 
-    def _sells(self, per_bar):
-        """Up to per_bar sell orders splitting the position into
-        slice-sized pieces; the last piece empties the position."""
-        orders = []
-        remaining = self.qty
-        while remaining > 0 and len(orders) < per_bar:
-            qty = self._sell_slice_qty_for(remaining)
-            orders.append(self._sell(qty))
-            remaining -= qty
-        return orders
+    def _hold(self, state, seq, block, block_pos, close, pos_qty):
+        p = self.p
+        t = self.trip
+        if pos_qty == 0:
+            self._close_trip_log(seq)
+            self.phase = "FLAT"
+            self.trip = None
+            return []
+        if close > t["high"]:
+            t["high"] = close
+        if state.equity > t["peak_equity"]:
+            t["peak_equity"] = state.equity
+        avg = self._avg_entry()
+        if avg is None:
+            return []
+        # Per-kind exits: relaxed trips may use tighter stop/trail.
+        eff_stop = p["stop_bps"]
+        eff_trail = p["trail_bps"]
+        if t["kind"] == "rel":
+            if p["relaxed_stop_bps"] is not None:
+                eff_stop = p["relaxed_stop_bps"]
+            if p["relaxed_trail_bps"] is not None:
+                eff_trail = p["relaxed_trail_bps"]
+        # Take profit.
+        if close * 10000 >= avg * (10000 + p["tp_bps"]):
+            return self._exit_now(state, close, pos_qty, "tp")
+        # Waterfall guard in HOLD, checked before the stop/trail: a tighter
+        # invalidation than the stop, and it exits fast (one shot).
+        if p["wf_hold_bps"] > 0 and p["wf_hold_bps"] < eff_stop:
+            if close * 10000 <= avg * (10000 - p["wf_hold_bps"]):
+                t["emergency"] = True
+                return self._exit_now(state, close, pos_qty, "waterfall-guard")
+        # Trailing fall below the highest close since entry.
+        if close * 10000 <= t["high"] * (10000 - eff_trail):
+            return self._exit_now(state, close, pos_qty, "trail")
+        # Hard stop below the average entry price.
+        if close * 10000 <= avg * (10000 - eff_stop):
+            return self._exit_now(state, close, pos_qty, "stop")
+        # Time stop.
+        if seq - t["entry_seq"] >= p["time_stop"]:
+            return self._exit_now(state, close, pos_qty, "time")
+        # Forced exit from force_exit_bar.
+        if block_pos >= p["force_exit_bar"]:
+            return self._exit_now(state, close, pos_qty, "forced")
+        # Equity drawdown guard vs the trip's peak equity.
+        if state.equity * 10000 <= t["peak_equity"] * (10000 - p["dd_guard_bps"]):
+            return self._exit_now(state, close, pos_qty, "dd-guard")
+        return []
 
-    def _sell_slice_qty_for(self, remaining):
-        close = self.closes[-1]
-        target = self.p["slice_usdc"] * 1_010_000  # slice + 1% in units
-        qty = target * _QTY_PRICE_DEN // close
-        if qty <= 0:
-            return remaining
-        return min(qty, remaining)
-
-    def _slice_units(self):
-        return self.p.get("slice_usdc", 100) * 1_000_000
-
-    def _buy(self):
-        self.orders_sent += 1
-        return {"side": "buy", "symbol": SYMBOL,
-                "notional_quote_units": self._slice_units(),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS}
-
-    def _sell(self, qty=None):
-        self.orders_sent += 1
-        if qty is None:
-            qty = self._sell_slice_qty_for(self.qty)
-        return {"side": "sell", "symbol": SYMBOL,
-                "qty": qty,
-                "max_slippage_bps": MAX_SLIPPAGE_BPS}
-
-    def on_fill(self, side, price, qty, amount):
-        """Record a fill. amount = notional spent (buy) or proceeds (sell).
-        self.qty is kept running here: several fills of one reply land
-        before the next bar, and the trip must close on the last of them."""
-        if side == "buy":
-            if self.qty + qty > 0:
-                self.avg_entry = (self.avg_entry * self.qty + price * qty) // (self.qty + qty)
-            self.qty += qty
-            self.trip_buy_cost += amount
-            if self.peak_close == 0:
-                self.peak_close = price
+    def _exit(self, state, close, pos_qty):
+        p = self.p
+        if pos_qty <= 0:
+            self.phase = "FLAT"
+            self.trip = None
+            return []
+        if self.trip is not None and self.trip.get("emergency") \
+                and p["emergency_one_shot"]:
+            qty = pos_qty
         else:
-            self.qty -= qty
-            self.trip_sell_got += amount
-            if self.qty <= 0:
-                # Trip closed: record whether it made money.
-                self.last_trip_profit = self.trip_sell_got >= self.trip_buy_cost
-                self.avg_entry = 0
-                self.peak_close = 0
-                self.phase = "FLAT"
+            qty = self._qty_for_value(p["sell_usdc"], close)
+            if qty <= 0:
+                qty = pos_qty
+            if qty >= pos_qty:
+                qty = pos_qty
+        return [{"side": "sell", "symbol": SYMBOL, "qty": qty,
+                 "max_slippage_bps": p["max_slip_bps"]}]
 
 
 def on_batch(state, batch):
-    # Report fills from the previous bar's orders first -- even on a
-    # batch with no CBBTC bar (a gap), so trip accounting never goes
-    # stale when an order is rejected for no_bar.
-    for fill in batch.get("fills", []):
-        if fill.get("status") != "filled":
-            continue
-        strat.on_fill(fill["side"], int(fill["price"]), int(fill["qty"]),
-                      int(fill["notional_quote_units"]))
-    bar = state.latest.get(SYMBOL)
-    if bar is None or state.warming_up:
-        return []
-    close = int(bar["c"])
-    pos = state.positions.get(SYMBOL)
-    qty = pos.qty if pos else 0
-    return strat.on_bar(state.seq, close, state.cash, qty)
+    return _STRATEGY.on_batch(state, batch)
 
 
-strat = Strategy()
-
-
-def main():
-    makefun_bars.run(on_batch)
+_STRATEGY = Strategy()
 
 
 if __name__ == "__main__":
-    main()
+    makefun_bars.run(on_batch)
